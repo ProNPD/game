@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Тьма у стен — ASCII</title>
+<style>
+  /* Монохромная палитра */
+  :root {
+    --bg: #000;
+    --fg: #ddd;
+  }
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  .wrap {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    height: 100%;
+  }
+  header, footer {
+    padding: 6px 10px;
+    user-select: none;
+    white-space: pre;
+  }
+  header {
+    border-bottom: 1px solid #222;
+  }
+  footer {
+    border-top: 1px solid #222;
+    opacity: 0.85;
+  }
+  #view {
+    white-space: pre;
+    padding: 8px 10px;
+    line-height: 1.0;
+    letter-spacing: 0.5px;
+    overflow: hidden;
+    user-select: none;
+  }
+  .hint { opacity: 0.9; }
+  .dim { opacity: 0.7; }
+  /* Скрываем выделение текста по даблклику/space */
+  * { -webkit-tap-highlight-color: transparent; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    Тьма у стен — ASCII (офлайн)
+  </header>
+  <pre id="view" aria-label="ascii game viewport"></pre>
+  <footer class="hint">
+    Ходьба: WASD/стрелки | Выстрел: Space/Enter | Двери: упритесь в '+' чтобы открыть (станет '.') | Собака: '@'
+  </footer>
+</div>
+
+<script>
+/*
+  Тьма у стен — простая офлайн ASCII-игра.
+  - Монохромная графика (один цвет).
+  - Фиксированная карта, вид сверху.
+  - Игрок ходит и стреляет, собака @ помогает в радиусе.
+  - Жители дружелюбны, союзный огонь отключён.
+  - Враги (Z) идут к жителям/игроку.
+  - Двери '+' открываются при попытке войти: становятся '.'
+*/
+
+// ---------- Константы ----------
+const TICK_MS = 90;             // период игрового тика
+const ARROW_COOLDOWN = 180;     // перезарядка лука (мс)
+const DOG_ATTACK_COOLDOWN = 400;// частота укусов собаки (мс)
+const DOG_ATTACK_RADIUS = 4;    // радиус атаки собаки
+const ZOMBIE_SPAWN_INTERVAL = 2200; // период появления новых Z (мс)
+const ZOMBIE_STEP_EVERY = 2;    // зомби двигаются раз в N тиков
+const WORLD_W = 44;
+const WORLD_H = 22;
+
+// Плитки (ASCII)
+const TILE = {
+  EMPTY: ' ',
+  FLOOR: '.',
+  WALL: '#',
+  HOUSE: 'H',
+  DOOR: '+', // закрыто
+};
+
+// Сущности (ASCII)
+const GLYPH = {
+  PLAYER: 'P',
+  DOG: '@',
+  VILLAGER: 'v',
+  ZOMBIE: 'Z',
+  ARROW_H: '-', // горизонтальная стрела
+  ARROW_V: '|', // вертикальная стрела
+  EFFECT: '*',  // краткий эффект удара
+};
+
+// ---------- Карта ----------
+// Снаружи — пустошь '.', внутри — деревня с внутренней стеной '#'
+const baseMap = (() => {
+  const w = WORLD_W, h = WORLD_H;
+  // Заполняем пустошью (пол)
+  const a = Array.from({ length: h }, () => Array.from({ length: w }, () => TILE.FLOOR));
+
+  // Внутренняя стена-оградa: прямоугольник
+  const x1 = 5, y1 = 3, x2 = w - 6, y2 = h - 4;
+  for (let x = x1; x <= x2; x++) { a[y1][x] = TILE.WALL; a[y2][x] = TILE.WALL; }
+  for (let y = y1; y <= y2; y++) { a[y][x1] = TILE.WALL; a[y][x2] = TILE.WALL; }
+
+  // Ворота (двери) в северной и южной стенах
+  a[y1][Math.floor((x1 + x2) / 2)] = TILE.DOOR;
+  a[y2][Math.floor((x1 + x2) / 2)] = TILE.DOOR;
+
+  // Пара домиков внутри (H = стены дома)
+  function house(x, y, w2, h2, doorSide = 'S') {
+    for (let i = 0; i < w2; i++) { a[y][x + i] = TILE.HOUSE; a[y + h2 - 1][x + i] = TILE.HOUSE; }
+    for (let j = 0; j < h2; j++) { a[y + j][x] = TILE.HOUSE; a[y + j][x + w2 - 1] = TILE.HOUSE; }
+    // дверной проём '+'
+    if (doorSide === 'S') a[y + h2 - 1][x + Math.floor(w2 / 2)] = TILE.DOOR;
+    if (doorSide === 'N') a[y][x + Math.floor(w2 / 2)] = TILE.DOOR;
+    if (doorSide === 'W') a[y + Math.floor(h2 / 2)][x] = TILE.DOOR;
+    if (doorSide === 'E') a[y + Math.floor(h2 / 2)][x + w2 - 1] = TILE.DOOR;
+  }
+  house(10, 6, 8, 5, 'S');
+  house(26, 6, 9, 6, 'S');
+  house(14, 13, 7, 5, 'N');
+
+  return a.map(row => row.join(''));
+})();
+
+// ---------- Состояние игры ----------
+const state = {
+  map: baseMap.slice(), // массив строк
+  tick: 0,
+  player: { x: 12, y: 11, lastDx: 1, lastDy: 0, lastShotAt: 0 },
+  dog: { x: 13, y: 11, lastBiteAt: 0 },
+  villagers: [
+    { x: 20, y: 9, alive: true },
+    { x: 30, y: 11, alive: true },
+    { x: 18, y: 15, alive: true },
+  ],
+  zombies: [],
+  arrows: [],     // {x,y,dx,dy}
+  effects: [],    // краткоживущие визуальные эффекты {x,y,t}
+  keys: new Set(),
+};
+
+// Стартовые зомби внутри, чтобы собака дерётся с самого начала
+state.zombies.push(
+  { x: 22, y: 11, hp: 1 },
+  { x: 28, y: 14, hp: 1 }
+);
+
+// ---------- Утилиты ----------
+function inBounds(x, y) { return x >= 0 && y >= 0 && x < WORLD_W && y < WORLD_H; }
+function tileAt(x, y) { return inBounds(x, y) ? state.map[y][x] : TILE.WALL; }
+function isBlockingTile(ch) {
+  return ch === TILE.WALL || ch === TILE.HOUSE;
+}
+function isClosedDoor(ch) { return ch === TILE.DOOR; }
+function manhattan(ax, ay, bx, by) { return Math.abs(ax - bx) + Math.abs(ay - by); }
+function nowMs() { return performance.now(); }
+
+function setTile(x, y, ch) {
+  const row = state.map[y];
+  state.map[y] = row.substring(0, x) + ch + row.substring(x + 1);
+}
+
+// ---------- Ввод ----------
+window.addEventListener('keydown', (e) => {
+  const k = e.key;
+  // Блокируем прокрутку стрелками/пробелом
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(k)) e.preventDefault();
+  state.keys.add(k);
+  // Стрельба по Space/Enter
+  if (k === ' ' || k === 'Enter') tryShoot();
+});
+window.addEventListener('keyup', (e) => state.keys.delete(e.key));
+
+// ---------- Движение игрока и открытие дверей ----------
+function tryMove(entity, dx, dy, openDoors = false) {
+  const nx = entity.x + dx, ny = entity.y + dy;
+  if (!inBounds(nx, ny)) return false;
+  const t = tileAt(nx, ny);
+
+  // Дверь открывается при попытке войти
+  if (isClosedDoor(t) && openDoors) {
+    setTile(nx, ny, TILE.FLOOR);
+  }
+
+  const tt = tileAt(nx, ny);
+  if (isBlockingTile(tt) || isClosedDoor(tt)) return false;
+
+  // Проверяем занятость другими сущностями (кроме трупов). Игрок/пёс не проходят через живых.
+  if (isOccupied(nx, ny)) return false;
+
+  entity.x = nx; entity.y = ny;
+  return true;
+}
+
+function isOccupied(x, y, ignore = null) {
+  if (state.player !== ignore && state.player.x === x && state.player.y === y) return true;
+  if (state.dog !== ignore && state.dog.x === x && state.dog.y === y) return true;
+  for (const v of state.villagers) if (v !== ignore && v.alive && v.x === x && v.y === y) return true;
+  for (const z of state.zombies) if (z !== ignore && z.hp > 0 && z.x === x && z.y === y) return true;
+  return false;
+}
+
+// ---------- Стрельба ----------
+function tryShoot() {
+  const t = nowMs();
+  if (t - state.player.lastShotAt < ARROW_COOLDOWN) return;
+  state.player.lastShotAt = t;
+
+  let { lastDx: dx, lastDy: dy } = state.player;
+  if (dx === 0 && dy === 0) { dx = 0; dy = -1; } // по умолчанию вверх
+  if (dx === 0 && dy === 0) return;
+
+  const x = state.player.x + dx, y = state.player.y + dy;
+  if (!inBounds(x, y)) return;
+  const ch = (dx !== 0) ? GLYPH.ARROW_H : GLYPH.ARROW_V;
+  state.arrows.push({ x, y, dx, dy, ch });
+}
+
+// ---------- Логика собаки ----------
+function dogThink() {
+  // Пёс следует за игроком, но не проходит сквозь стены
+  const dx = clampToOne(state.player.x - state.dog.x);
+  const dy = clampToOne(state.player.y - state.dog.y);
+  // пробуем идти по главной оси, затем по вторичной
+  if (Math.abs(dx) + Math.abs(dy) > 0) {
+    if (!tryMove(state.dog, dx, 0, false)) tryMove(state.dog, 0, dy, false);
+  }
+
+  // Атака ближайшего зомби в радиусе
+  const t = nowMs();
+  if (t - state.dog.lastBiteAt < DOG_ATTACK_COOLDOWN) return;
+  let best = null, bestD = 1e9;
+  for (const z of state.zombies) {
+    if (z.hp <= 0) continue;
+    const d = manhattan(state.dog.x, state.dog.y, z.x, z.y);
+    if (d <= DOG_ATTACK_RADIUS && d < bestD) { best = z; bestD = d; }
+  }
+  if (best) {
+    state.dog.lastBiteAt = t;
+    // Укус: мгновенно убивает (просто и зрелищно)
+    best.hp = 0;
+    state.effects.push({ x: best.x, y: best.y, t: 120, ch: GLYPH.EFFECT });
+  }
+}
+
+function clampToOne(n) { return n === 0 ? 0 : (n > 0 ? 1 : -1); }
+
+// ---------- Логика зомби ----------
+function zombiesThink() {
+  // Движение раз в N тиков
+  if (state.tick % ZOMBIE_STEP_EVERY !== 0) return;
+
+  for (const z of state.zombies) {
+    if (z.hp <= 0) continue;
+
+    // Цель — ближайший живой житель, иначе игрок
+    let target = null, td = 1e9;
+    for (const v of state.villagers) {
+      if (!v.alive) continue;
+      const d = manhattan(z.x, z.y, v.x, v.y);
+      if (d < td) { td = d; target = v; }
+    }
+    const dPlayer = manhattan(z.x, z.y, state.player.x, state.player.y);
+    if (!target || dPlayer < td) { target = state.player; td = dPlayer; }
+
+    const dx = clampToOne(target.x - z.x);
+    const dy = clampToOne(target.y - z.y);
+
+    // Попытка основного шага, затем альтернативного
+    let moved = false;
+    const options = (Math.abs(target.x - z.x) >= Math.abs(target.y - z.y))
+      ? [[dx,0],[0,dy]]
+      : [[0,dy],[dx,0]];
+    for (const [mx, my] of options) {
+      if (mx === 0 && my === 0) continue;
+      const nx = z.x + mx, ny = z.y + my;
+      if (!inBounds(nx, ny)) continue;
+      const t = tileAt(nx, ny);
+      if (isBlockingTile(t) || isClosedDoor(t)) continue;
+
+      // Столкновение с целями: жителя убивает, игрока ранит (для простоты — проигнорируем урон игроку)
+      const vill = state.villagers.find(v => v.alive && v.x === nx && v.y === ny);
+      if (vill) {
+        vill.alive = false;
+        state.effects.push({ x: nx, y: ny, t: 150, ch: GLYPH.EFFECT });
+        moved = true; z.x = nx; z.y = ny;
+        break;
+      }
+      // Игрок — просто блокируем позицию (можно расширить до урона/отбрасывания)
+      if (state.player.x === nx && state.player.y === ny) {
+        // Зомби не входит в клетку игрока
+        moved = true; // считаем, что "напал", но остаётся на месте
+        break;
+      }
+      // Пёс бессмертен и не является целью (игнорируем его)
+      if (isOccupied(nx, ny)) continue;
+
+      z.x = nx; z.y = ny; moved = true; break;
+    }
+
+    if (!moved) {
+      // Если застрял — небольшой дрожащий блуждающий шаг по диагонали/окрестности
+      const rnd = [[1,0],[-1,0],[0,1],[0,-1]];
+      const [mx,my] = rnd[(Math.random()*rnd.length)|0];
+      const nx = z.x + mx, ny = z.y + my;
+      const t = tileAt(nx, ny);
+      if (inBounds(nx,ny) && !isBlockingTile(t) && !isClosedDoor(t) && !isOccupied(nx,ny)) {
+        z.x = nx; z.y = ny;
+      }
+    }
+  }
+}
+
+// ---------- Полёт стрел ----------
+function arrowsStep() {
+  const next = [];
+  for (const a of state.arrows) {
+    const nx = a.x + a.dx, ny = a.y + a.dy;
+    if (!inBounds(nx, ny)) continue;
+
+    const t = tileAt(nx, ny);
+    // Стрелы бьются о стены/закрытые двери
+    if (isBlockingTile(t) || isClosedDoor(t)) continue;
+
+    // Дружественный огонь выключен: игнорируем жителей и собаку
+    const hitZ = state.zombies.find(z => z.hp > 0 && z.x === nx && z.y === ny);
+    if (hitZ) {
+      hitZ.hp -= 1;
+      if (hitZ.hp <= 0) {
+        state.effects.push({ x: nx, y: ny, t: 120, ch: GLYPH.EFFECT });
+      }
+      continue; // стрела исчезает при попадании
+    }
+
+    // Двигаем стрелу дальше
+    a.x = nx; a.y = ny;
+    next.push(a);
+  }
+  state.arrows = next;
+}
+
+// ---------- Спавн зомби ----------
+let lastSpawnAt = nowMs();
+function spawnZombies() {
+  const t = nowMs();
+  if (t - lastSpawnAt < ZOMBIE_SPAWN_INTERVAL) return;
+  lastSpawnAt = t;
+
+  // Точки появления: в пустоши вне внутренней стены (появляются у верхней/нижней кромки карты)
+  const candidates = [];
+  for (let x = 1; x < WORLD_W - 1; x++) {
+    candidates.push([x, 1]);
+    candidates.push([x, WORLD_H - 2]);
+  }
+  // Выбираем 1-2 позиции
+  const count = 1 + (Math.random() < 0.4 ? 1 : 0);
+  for (let i = 0; i < count; i++) {
+    const [sx, sy] = candidates[(Math.random() * candidates.length) | 0];
+    if (!isOccupied(sx, sy)) {
+      const t = tileAt(sx, sy);
+      if (!isBlockingTile(t)) state.zombies.push({ x: sx, y: sy, hp: 1 });
+    }
+  }
+}
+
+// ---------- Игровой цикл ----------
+function update() {
+  state.tick++;
+
+  // Управление игроком
+  let dx = 0, dy = 0;
+  if (state.keys.has('ArrowUp') || state.keys.has('w') || state.keys.has('W')) dy = -1;
+  else if (state.keys.has('ArrowDown') || state.keys.has('s') || state.keys.has('S')) dy = 1;
+  if (state.keys.has('ArrowLeft') || state.keys.has('a') || state.keys.has('A')) dx = -1;
+  else if (state.keys.has('ArrowRight') || state.keys.has('d') || state.keys.has('D')) dx = 1;
+
+  if (dx !== 0 || dy !== 0) {
+    // Вектор последнего направления для прицеливания
+    state.player.lastDx = dx; state.player.lastDy = dy;
+    tryMove(state.player, dx, dy, true); // true — открываем двери
+  }
+
+  dogThink();
+  zombiesThink();
+  arrowsStep();
+  spawnZombies();
+  stepEffects();
+  render();
+}
+
+function stepEffects() {
+  const next = [];
+  for (const e of state.effects) {
+    e.t -= TICK_MS;
+    if (e.t > 0) next.push(e);
+  }
+  state.effects = next;
+}
+
+// ---------- Рендер ----------
+const view = document.getElementById('view');
+
+function render() {
+  // Буфер символов
+  const buf = state.map.map(row => row.split(''));
+  // Подсказки/украшения: рисуем могилы за стенами (визуально)
+  sprinkleGraves(buf);
+
+  // Жители
+  for (const v of state.villagers) {
+    if (!v.alive) continue;
+    buf[v.y][v.x] = GLYPH.VILLAGER;
+  }
+  // Зомби
+  for (const z of state.zombies) {
+    if (z.hp <= 0) continue;
+    buf[z.y][z.x] = GLYPH.ZOMBIE;
+  }
+  // Стрелы
+  for (const a of state.arrows) {
+    buf[a.y][a.x] = a.ch;
+  }
+  // Эффекты
+  for (const e of state.effects) {
+    if (inBounds(e.x, e.y)) buf[e.y][e.x] = e.ch;
+  }
+  // Пёс и игрок сверху
+  buf[state.dog.y][state.dog.x] = GLYPH.DOG;
+  buf[state.player.y][state.player.x] = GLYPH.PLAYER;
+
+  // HUD
+  const villagersAlive = state.villagers.filter(v => v.alive).length;
+  const hud = `Жители: ${villagersAlive}/${state.villagers.length}   Зомби: ${state.zombies.filter(z=>z.hp>0).length}   Лук: ${cooldownPct(state.player.lastShotAt, ARROW_COOLDOWN)}%   Пёс: радиус ${DOG_ATTACK_RADIUS}`;
+  const lines = buf.map(r => r.join(''));
+  lines.unshift(hud);
+  view.textContent = lines.join('\n');
+}
+
+function cooldownPct(last, cd) {
+  const remain = Math.min(1, Math.max(0, (nowMs() - last) / cd));
+  return remain === 1 ? 'готов' : `${Math.floor(remain * 100)}`;
+}
+
+function sprinkleGraves(buf) {
+  // Несколько символов '†' за стенами для атмосферы
+  const tries = 40;
+  for (let i = 0; i < tries; i++) {
+    const x = (Math.random() * WORLD_W) | 0;
+    const y = (Math.random() * WORLD_H) | 0;
+    const ch = buf[y][x];
+    if (ch === TILE.FLOOR && nearOuter(x, y)) buf[y][x] = '†';
+  }
+}
+function nearOuter(x, y) {
+  // Считаем "внешней" областью область ближе к краям карты
+  return x < 5 || x > WORLD_W - 6 || y < 3 || y > WORLD_H - 4;
+}
+
+// ---------- Старт ----------
+render();
+const loop = setInterval(update, TICK_MS);
+
+// Небольшая страховка: остановка при потере фокуса вкладки
+document.addEventListener('visibilitychange', () => {
+  // Оставим игру работать; при желании можно было бы ставить на паузу
+});
+</script>
+</body>
+</html>
